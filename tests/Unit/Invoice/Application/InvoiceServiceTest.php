@@ -14,12 +14,14 @@ use Modules\Invoices\Domain\Exceptions\ConcurrentModificationException;
 use Modules\Invoices\Domain\Exceptions\InvalidInvoiceException;
 use Modules\Invoices\Domain\Exceptions\InvalidStatusTransitionException;
 use Modules\Invoices\Domain\Exceptions\InvoiceNotFoundException;
+use Modules\Invoices\Domain\ValueObjects\DeliveryId;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\NullLogger;
 use Ramsey\Uuid\Uuid;
 use Ramsey\Uuid\UuidInterface;
 use RuntimeException;
+use Tests\Support\Invoices\FixedClock;
 use Tests\Support\Invoices\InMemoryInvoiceRepository;
 use Tests\Support\Invoices\InvoiceMother;
 use Tests\Support\Invoices\RecordingInvoiceNotifier;
@@ -30,13 +32,16 @@ final class InvoiceServiceTest extends TestCase
 
     private RecordingInvoiceNotifier $notifier;
 
+    private FixedClock $clock;
+
     private InvoiceService $service;
 
     protected function setUp(): void
     {
         $this->invoices = new InMemoryInvoiceRepository;
         $this->notifier = new RecordingInvoiceNotifier;
-        $this->service = new InvoiceService($this->invoices, $this->notifier, new NullLogger);
+        $this->clock = new FixedClock;
+        $this->service = new InvoiceService($this->invoices, $this->notifier, new NullLogger, $this->clock);
     }
 
     public function test_create_saves_draft_invoice_with_product_lines(): void
@@ -74,7 +79,7 @@ final class InvoiceServiceTest extends TestCase
         $this->service->send($id);
 
         self::assertSame(StatusEnum::Sending, $this->statusOf($id));
-        self::assertEquals([new InvoiceSendingStarted($id)], $this->invoices->publishedEvents);
+        self::assertEquals([new InvoiceSendingStarted($id, $this->deliveryOf($id))], $this->invoices->publishedEvents);
         self::assertSame([], $this->notifier->sent);
     }
 
@@ -126,7 +131,7 @@ final class InvoiceServiceTest extends TestCase
     {
         $id = $this->seed(StatusEnum::Sending);
 
-        $this->service->notifyCustomer($id);
+        $this->service->notifyCustomer($this->deliveryOf($id));
 
         self::assertCount(1, $this->notifier->sent);
         self::assertTrue($this->notifier->sent[0]->invoiceId->equals($id));
@@ -135,7 +140,7 @@ final class InvoiceServiceTest extends TestCase
     #[DataProvider('notSendingStatuses')]
     public function test_notify_customer_skips_invoice_not_in_sending(?StatusEnum $status): void
     {
-        $this->service->notifyCustomer($this->seed($status));
+        $this->service->notifyCustomer($this->deliveryOf($this->seed($status)));
 
         self::assertSame([], $this->notifier->sent);
     }
@@ -147,14 +152,14 @@ final class InvoiceServiceTest extends TestCase
 
         $this->expectException(RuntimeException::class);
 
-        $this->service->notifyCustomer($id);
+        $this->service->notifyCustomer($this->deliveryOf($id));
     }
 
     public function test_abandon_sending_returns_invoice_to_draft(): void
     {
         $id = $this->seed(StatusEnum::Sending);
 
-        $this->service->abandonSending($id, new RuntimeException('Mail server down'));
+        $this->service->abandonSending($this->deliveryOf($id), new RuntimeException('Mail server down'));
 
         self::assertSame(StatusEnum::Draft, $this->statusOf($id));
     }
@@ -164,7 +169,7 @@ final class InvoiceServiceTest extends TestCase
     {
         $id = $this->seed($status);
 
-        $this->service->abandonSending($id, new RuntimeException('Mail server down'));
+        $this->service->abandonSending($this->deliveryOf($id), new RuntimeException('Mail server down'));
 
         self::assertSame($status, $this->statusOf($id));
     }
@@ -173,7 +178,7 @@ final class InvoiceServiceTest extends TestCase
     {
         $id = $this->seed(StatusEnum::Sending);
 
-        $this->service->markDelivered($id);
+        $this->service->markDelivered($this->deliveryOf($id));
 
         self::assertSame(StatusEnum::SentToClient, $this->statusOf($id));
     }
@@ -183,7 +188,7 @@ final class InvoiceServiceTest extends TestCase
     {
         $id = $this->seed($status);
 
-        $this->service->markDelivered($id);
+        $this->service->markDelivered($this->deliveryOf($id));
 
         self::assertSame($status, $this->statusOf($id));
     }
@@ -193,15 +198,80 @@ final class InvoiceServiceTest extends TestCase
         $id = $this->seed(StatusEnum::Sending);
         $this->invoices->conflictOnNextSave();
 
-        $this->service->markDelivered($id);
+        $this->service->markDelivered($this->deliveryOf($id));
 
+        self::assertSame(StatusEnum::Sending, $this->statusOf($id));
+    }
+
+    public function test_earlier_delivery_does_not_affect_a_new_attempt(): void
+    {
+        $id = $this->seed(StatusEnum::Draft);
+        $this->service->send($id);
+        $earlier = $this->deliveryOf($id);
+        $this->service->abandonSending($earlier, null);
+        $this->service->send($id);
+
+        $this->service->notifyCustomer($earlier);
+        $this->service->markDelivered($earlier);
+        $this->service->abandonSending($earlier, null);
+
+        self::assertSame(StatusEnum::Sending, $this->statusOf($id));
+        self::assertFalse($this->deliveryOf($id)->equals($earlier));
+        self::assertSame([], $this->notifier->sent);
+    }
+
+    public function test_expire_sending_counts_from_handover(): void
+    {
+        $id = $this->seed(StatusEnum::Draft);
+        $this->service->send($id);
+        $this->clock->advance('+3 hours');
+        $this->service->notifyCustomer($this->deliveryOf($id));
+
+        $this->clock->advance('+60 minutes');
+        self::assertSame(0, $this->service->expireSending(60, 1440));
+
+        $this->clock->advance('+1 second');
+        self::assertSame(1, $this->service->expireSending(60, 1440));
+        self::assertSame(StatusEnum::Draft, $this->statusOf($id));
+    }
+
+    public function test_expire_sending_waits_longer_for_invoice_never_handed_over(): void
+    {
+        $id = $this->seed(StatusEnum::Draft);
+        $this->service->send($id);
+
+        $this->clock->advance('+1440 minutes');
+        self::assertSame(0, $this->service->expireSending(60, 1440));
+
+        $this->clock->advance('+1 second');
+        self::assertSame(1, $this->service->expireSending(60, 1440));
+        self::assertSame(StatusEnum::Draft, $this->statusOf($id));
+    }
+
+    public function test_notify_customer_does_not_notify_when_invoice_changes_concurrently(): void
+    {
+        $id = $this->seed(StatusEnum::Sending);
+        $this->invoices->conflictOnNextSave();
+
+        $this->service->notifyCustomer($this->deliveryOf($id));
+
+        self::assertSame([], $this->notifier->sent);
+    }
+
+    public function test_expire_sending_skips_invoice_changed_concurrently(): void
+    {
+        $id = $this->seed(StatusEnum::Draft);
+        $this->service->send($id);
+        $this->clock->advance('+1441 minutes');
+        $this->invoices->conflictOnNextSave();
+
+        self::assertSame(0, $this->service->expireSending(60, 1440));
         self::assertSame(StatusEnum::Sending, $this->statusOf($id));
     }
 
     public static function notSendingStatuses(): iterable
     {
         yield 'unknown invoice' => [null];
-        yield 'draft' => [StatusEnum::Draft];
         yield 'sent to client' => [StatusEnum::SentToClient];
     }
 
@@ -215,6 +285,11 @@ final class InvoiceServiceTest extends TestCase
         $this->invoices->seed($invoice);
 
         return $invoice->id;
+    }
+
+    private function deliveryOf(UuidInterface $id): DeliveryId
+    {
+        return $this->invoices->find($id)?->sendingAttempt->deliveryId ?? DeliveryId::generate();
     }
 
     private function statusOf(UuidInterface $id): ?StatusEnum

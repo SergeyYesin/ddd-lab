@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 namespace Modules\Invoices\Infrastructure\Persistence;
 
+use DateTimeImmutable;
 use Illuminate\Database\ConnectionInterface;
+use Illuminate\Database\Eloquent\Builder;
 use Modules\Invoices\Domain\Entities\Invoice;
 use Modules\Invoices\Domain\Entities\ProductLine;
 use Modules\Invoices\Domain\Enums\StatusEnum;
@@ -12,10 +14,12 @@ use Modules\Invoices\Domain\Events\InvoiceSendingStarted;
 use Modules\Invoices\Domain\Exceptions\ConcurrentModificationException;
 use Modules\Invoices\Domain\Repositories\InvoiceRepositoryInterface;
 use Modules\Invoices\Domain\ValueObjects\CustomerName;
+use Modules\Invoices\Domain\ValueObjects\DeliveryId;
 use Modules\Invoices\Domain\ValueObjects\Email;
 use Modules\Invoices\Domain\ValueObjects\Money;
 use Modules\Invoices\Domain\ValueObjects\ProductName;
 use Modules\Invoices\Domain\ValueObjects\Quantity;
+use Modules\Invoices\Domain\ValueObjects\SendingAttempt;
 use Modules\Invoices\Infrastructure\Outbox\InvoiceOutbox;
 use Modules\Invoices\Infrastructure\Persistence\Models\InvoiceModel;
 use Modules\Invoices\Infrastructure\Persistence\Models\ProductLineModel;
@@ -38,14 +42,35 @@ final class EloquentInvoiceRepository implements InvoiceRepositoryInterface
     {
         $model = InvoiceModel::query()->with('productLines')->find($id->toString());
 
-        if ($model === null) {
-            return null;
-        }
+        return $model === null ? null : $this->track($model);
+    }
 
-        $invoice = $this->toDomain($model);
-        $this->versions[$invoice] = $model->version;
+    public function findByDeliveryId(DeliveryId $deliveryId): ?Invoice
+    {
+        $model = InvoiceModel::query()
+            ->with('productLines')
+            ->where('delivery_id', $deliveryId->toString())
+            ->first();
 
-        return $invoice;
+        return $model === null ? null : $this->track($model);
+    }
+
+    public function findOverdueSending(DateTimeImmutable $handoverStartedBefore, DateTimeImmutable $waitingSinceBefore, int $limit): array
+    {
+        return InvoiceModel::query()
+            ->with('productLines')
+            ->where('status', StatusEnum::Sending->value)
+            ->where(static fn (Builder $query): Builder => $query
+                ->where('handover_started_at', '<', $handoverStartedBefore)
+                ->orWhere(static fn (Builder $query): Builder => $query
+                    ->whereNull('handover_started_at')
+                    ->where('sending_started_at', '<', $waitingSinceBefore)))
+            ->orderBy('sending_started_at')
+            ->limit($limit)
+            ->get()
+            ->map($this->track(...))
+            ->values()
+            ->all();
     }
 
     public function save(Invoice $invoice): void
@@ -68,6 +93,14 @@ final class EloquentInvoiceRepository implements InvoiceRepositoryInterface
         $this->versions[$invoice] = ($version ?? 0) + 1;
     }
 
+    private function track(InvoiceModel $model): Invoice
+    {
+        $invoice = $this->toDomain($model);
+        $this->versions[$invoice] = $model->version;
+
+        return $invoice;
+    }
+
     private function insert(Invoice $invoice): void
     {
         InvoiceModel::query()->create([
@@ -75,6 +108,9 @@ final class EloquentInvoiceRepository implements InvoiceRepositoryInterface
             'customer_name' => $invoice->customerName->value,
             'customer_email' => $invoice->customerEmail->value,
             'status' => $invoice->status->value,
+            'delivery_id' => $invoice->sendingAttempt?->deliveryId->toString(),
+            'sending_started_at' => $invoice->sendingAttempt?->startedAt,
+            'handover_started_at' => $invoice->sendingAttempt?->handoverStartedAt,
             'version' => 1,
         ]);
 
@@ -96,6 +132,9 @@ final class EloquentInvoiceRepository implements InvoiceRepositoryInterface
             ->where('version', $version)
             ->update([
                 'status' => $invoice->status->value,
+                'delivery_id' => $invoice->sendingAttempt?->deliveryId->toString(),
+                'sending_started_at' => $invoice->sendingAttempt?->startedAt,
+                'handover_started_at' => $invoice->sendingAttempt?->handoverStartedAt,
                 'version' => $version + 1,
             ]);
 
@@ -106,7 +145,20 @@ final class EloquentInvoiceRepository implements InvoiceRepositoryInterface
 
     private function appendToOutbox(InvoiceSendingStarted $event): void
     {
-        $this->outbox->append(InvoiceOutbox::SENDING_STARTED, $event->invoiceId);
+        $this->outbox->append(InvoiceOutbox::SENDING_STARTED, $event->invoiceId, $event->deliveryId);
+    }
+
+    private function sendingAttempt(InvoiceModel $invoice): ?SendingAttempt
+    {
+        if ($invoice->delivery_id === null || $invoice->sending_started_at === null) {
+            return null;
+        }
+
+        return new SendingAttempt(
+            DeliveryId::fromString($invoice->delivery_id),
+            $invoice->sending_started_at,
+            $invoice->handover_started_at,
+        );
     }
 
     private function toDomain(InvoiceModel $invoice): Invoice
@@ -116,6 +168,7 @@ final class EloquentInvoiceRepository implements InvoiceRepositoryInterface
             new CustomerName($invoice->customer_name),
             new Email($invoice->customer_email),
             StatusEnum::from($invoice->status),
+            $this->sendingAttempt($invoice),
             ...$invoice->productLines->map(
                 static fn (ProductLineModel $line): ProductLine => new ProductLine(
                     id: Uuid::fromString($line->id),

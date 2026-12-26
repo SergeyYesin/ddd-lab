@@ -49,7 +49,7 @@ final readonly class InvoiceOutboxRelay
         }
 
         $this->bus->dispatch(match ($message->type) {
-            InvoiceOutbox::SENDING_STARTED => new SendInvoiceNotificationJob($message->invoice_id),
+            InvoiceOutbox::SENDING_STARTED => new SendInvoiceNotificationJob($message->delivery_id),
         });
 
         $this->connection->table(InvoiceOutbox::TABLE)

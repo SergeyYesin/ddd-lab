@@ -56,6 +56,15 @@ We look at the overall shape of the solution, not a checklist. In particular:
 * Testing strategy — what you chose to test and why.
 * How the send/deliver workflow behaves when things do not go as expected.
 
+## Delivery Tracking:
+
+* Each send creates a new delivery ID, which is the reference passed to the Notification module. The webhook must return it: `GET /api/notification/hook/delivered/{delivery_id}`.
+* The delivery ID is logged as `Invoice notification handed over` in `storage/logs/laravel.log` and stored in `invoices.delivery_id`.
+* A webhook or failed job from an earlier send does not affect the current one.
+* `invoices:expire-sending` runs every minute and returns an invoice to `draft` when delivery is not confirmed within 60 minutes of being handed to the Notification module, or when it was never handed over within 24 hours. It can then be sent again.
+* Known limitation: a confirmation that arrives after the invoice returned to `draft` is ignored and logged, because only a `sending` invoice may become `sent-to-client`. Sending it again can notify the customer twice.
+* Notification is at-least-once. The provider should use the reference to discard duplicates of the same send.
+
 ## Note on the Notification Module:
 
 The Notification module included in this repository is a minimal, mock integration example. It is intentionally simple and should not be treated as a reference for DDD structure or for the expected invoice design.
@@ -63,4 +72,5 @@ The Notification module included in this repository is a minimal, mock integrati
 ## Setup Instructions:
 
 * Start the project by running `./start.sh`.
+* `start.sh` also starts a `queue` worker and a `scheduler`. Both are required: the scheduler relays the outbox to the queue, and the worker notifies the customer.
 * To access the container environment, use: `docker compose exec app bash`.

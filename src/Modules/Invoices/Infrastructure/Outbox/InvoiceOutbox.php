@@ -6,6 +6,7 @@ namespace Modules\Invoices\Infrastructure\Outbox;
 
 use Illuminate\Database\ConnectionInterface;
 use Illuminate\Support\Carbon;
+use Modules\Invoices\Domain\ValueObjects\DeliveryId;
 use Ramsey\Uuid\Uuid;
 use Ramsey\Uuid\UuidInterface;
 
@@ -19,12 +20,13 @@ final readonly class InvoiceOutbox
         private ConnectionInterface $connection,
     ) {}
 
-    public function append(string $type, UuidInterface $invoiceId): void
+    public function append(string $type, UuidInterface $invoiceId, DeliveryId $deliveryId): void
     {
         $this->connection->table(self::TABLE)->insert([
             'id' => Uuid::uuid7()->toString(),
             'type' => $type,
             'invoice_id' => $invoiceId->toString(),
+            'delivery_id' => $deliveryId->toString(),
             'created_at' => Carbon::now(),
         ]);
     }

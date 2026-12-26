@@ -4,9 +4,12 @@ declare(strict_types=1);
 
 namespace Tests\Support\Invoices;
 
+use DateTimeImmutable;
 use Modules\Invoices\Domain\Entities\Invoice;
+use Modules\Invoices\Domain\Enums\StatusEnum;
 use Modules\Invoices\Domain\Exceptions\ConcurrentModificationException;
 use Modules\Invoices\Domain\Repositories\InvoiceRepositoryInterface;
+use Modules\Invoices\Domain\ValueObjects\DeliveryId;
 use Ramsey\Uuid\UuidInterface;
 use WeakMap;
 
@@ -53,6 +56,36 @@ final class InMemoryInvoiceRepository implements InvoiceRepositoryInterface
         return $invoice;
     }
 
+    public function findByDeliveryId(DeliveryId $deliveryId): ?Invoice
+    {
+        foreach ($this->stored as $row) {
+            if ($row['invoice']->sendingAttempt?->deliveryId->equals($deliveryId) === true) {
+                return $this->find($row['invoice']->id);
+            }
+        }
+
+        return null;
+    }
+
+    public function findOverdueSending(DateTimeImmutable $handoverStartedBefore, DateTimeImmutable $waitingSinceBefore, int $limit): array
+    {
+        $rows = array_filter(
+            $this->stored,
+            static function (array $row) use ($handoverStartedBefore, $waitingSinceBefore): bool {
+                $attempt = $row['invoice']->sendingAttempt;
+
+                return $row['invoice']->status === StatusEnum::Sending && ($attempt->handoverStartedAt === null
+                    ? $attempt->startedAt < $waitingSinceBefore
+                    : $attempt->handoverStartedAt < $handoverStartedBefore);
+            },
+        );
+
+        return array_map(
+            fn (array $row): Invoice => $this->find($row['invoice']->id),
+            array_slice(array_values($rows), 0, $limit),
+        );
+    }
+
     public function save(Invoice $invoice): void
     {
         $key = $invoice->id->toString();
@@ -78,6 +111,7 @@ final class InMemoryInvoiceRepository implements InvoiceRepositoryInterface
             $invoice->customerName,
             $invoice->customerEmail,
             $invoice->status,
+            $invoice->sendingAttempt,
             ...$invoice->productLines,
         );
     }

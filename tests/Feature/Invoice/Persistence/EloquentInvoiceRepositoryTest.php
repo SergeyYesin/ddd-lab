@@ -4,10 +4,12 @@ declare(strict_types=1);
 
 namespace Tests\Feature\Invoice\Persistence;
 
+use DateTimeImmutable;
 use Modules\Invoices\Domain\Entities\Invoice;
 use Modules\Invoices\Domain\Entities\ProductLine;
 use Modules\Invoices\Domain\Enums\StatusEnum;
 use Modules\Invoices\Domain\Exceptions\ConcurrentModificationException;
+use Modules\Invoices\Domain\ValueObjects\DeliveryId;
 use Modules\Invoices\Infrastructure\Outbox\InvoiceOutbox;
 use Modules\Invoices\Infrastructure\Persistence\EloquentInvoiceRepository;
 use Modules\Invoices\Infrastructure\Persistence\Models\InvoiceModel;
@@ -68,9 +70,9 @@ final class EloquentInvoiceRepositoryTest extends TestCase
         $repository = $this->repository();
         $invoice = $this->findDraft($repository);
 
-        $invoice->send();
+        $this->send($invoice);
         $repository->save($invoice);
-        $invoice->markDelivered();
+        $invoice->markDelivered($invoice->sendingAttempt->deliveryId);
         $repository->save($invoice);
 
         self::assertSame(StatusEnum::SentToClient, $this->repository()->find($invoice->id)?->status);
@@ -82,9 +84,9 @@ final class EloquentInvoiceRepositoryTest extends TestCase
         $repository = $this->repository();
         $invoice = $this->findDraft($repository);
 
-        $invoice->send();
+        $this->send($invoice);
         $repository->save($invoice);
-        $invoice->markDelivered();
+        $invoice->markDelivered($invoice->sendingAttempt->deliveryId);
         $repository->save($invoice);
 
         self::assertSame([], $invoice->recordedEvents());
@@ -92,6 +94,7 @@ final class EloquentInvoiceRepositoryTest extends TestCase
         $this->assertDatabaseHas(InvoiceOutbox::TABLE, [
             'type' => InvoiceOutbox::SENDING_STARTED,
             'invoice_id' => $invoice->id->toString(),
+            'delivery_id' => $invoice->sendingAttempt->deliveryId->toString(),
             'dispatched_at' => null,
         ]);
     }
@@ -103,10 +106,10 @@ final class EloquentInvoiceRepositoryTest extends TestCase
         $staleRepository = $this->repository();
         $stale = $staleRepository->find($invoice->id);
 
-        $invoice->send();
+        $this->send($invoice);
         $firstRepository->save($invoice);
 
-        $stale?->send();
+        $this->send($stale);
 
         try {
             $staleRepository->save($stale);
@@ -115,6 +118,63 @@ final class EloquentInvoiceRepositoryTest extends TestCase
             $this->assertDatabaseCount(InvoiceOutbox::TABLE, 1);
             $this->assertDatabaseHas('invoices', ['id' => $invoice->id->toString(), 'version' => 2]);
         }
+    }
+
+    public function test_sending_attempt_is_stored_and_found_by_delivery_id(): void
+    {
+        $repository = $this->repository();
+        $invoice = $this->findDraft($repository);
+        $deliveryId = DeliveryId::generate();
+        $invoice->send($deliveryId, new DateTimeImmutable('2026-01-01 12:00:00'));
+        $repository->save($invoice);
+
+        $found = $this->repository()->findByDeliveryId($deliveryId);
+
+        self::assertTrue($found?->id->equals($invoice->id));
+        self::assertTrue($found->sendingAttempt->deliveryId->equals($deliveryId));
+        self::assertSame('2026-01-01 12:00:00', $found->sendingAttempt->startedAt->format('Y-m-d H:i:s'));
+
+        $invoice->startHandover($deliveryId, new DateTimeImmutable('2026-01-01 12:00:05'));
+        $repository->save($invoice);
+
+        self::assertSame(
+            '2026-01-01 12:00:05',
+            $this->repository()->findByDeliveryId($deliveryId)?->sendingAttempt->handoverStartedAt?->format('Y-m-d H:i:s'),
+        );
+
+        $invoice->cancelSending($deliveryId);
+        $repository->save($invoice);
+
+        self::assertNull($this->repository()->findByDeliveryId($deliveryId));
+    }
+
+    public function test_finds_only_overdue_sending_invoices(): void
+    {
+        $limits = ['handover_started_at' => '2026-01-02 11:00:00', 'sending_started_at' => '2026-01-01 12:00:00'];
+        $overdue = [
+            InvoiceModel::factory()->sending()->create(['sending_started_at' => '2025-12-01 12:00:00', 'handover_started_at' => '2026-01-02 10:59:59']),
+            InvoiceModel::factory()->sending()->create(['sending_started_at' => '2026-01-01 11:59:59']),
+        ];
+        InvoiceModel::factory()->sending()->create(['sending_started_at' => '2025-12-01 12:00:00', 'handover_started_at' => $limits['handover_started_at']]);
+        InvoiceModel::factory()->sending()->create(['sending_started_at' => $limits['sending_started_at']]);
+        InvoiceModel::factory()->sentToClient()->create(['sending_started_at' => '2025-12-01 12:00:00', 'handover_started_at' => '2025-12-01 12:00:00']);
+        InvoiceModel::factory()->create();
+
+        $found = $this->repository()->findOverdueSending(
+            new DateTimeImmutable($limits['handover_started_at']),
+            new DateTimeImmutable($limits['sending_started_at']),
+            10,
+        );
+
+        self::assertSame(
+            array_map(static fn (InvoiceModel $model): string => $model->id, $overdue),
+            array_map(static fn (Invoice $invoice): string => $invoice->id->toString(), $found),
+        );
+    }
+
+    private function send(Invoice $invoice): void
+    {
+        $invoice->send(DeliveryId::generate(), new DateTimeImmutable);
     }
 
     private function repository(): EloquentInvoiceRepository

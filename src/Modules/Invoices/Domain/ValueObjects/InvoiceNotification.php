@@ -10,6 +10,7 @@ final readonly class InvoiceNotification
 {
     public function __construct(
         public UuidInterface $invoiceId,
+        public DeliveryId $deliveryId,
         public Email $recipient,
         public string $subject,
         public string $message,

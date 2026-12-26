@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Tests\Unit\Invoice\Infrastructure;
 
+use Modules\Invoices\Domain\ValueObjects\DeliveryId;
 use Modules\Invoices\Domain\ValueObjects\Email;
 use Modules\Invoices\Domain\ValueObjects\InvoiceNotification;
 use Modules\Invoices\Infrastructure\Notifications\NotificationFacadeInvoiceNotifier;
@@ -26,17 +27,18 @@ final class NotificationFacadeInvoiceNotifierTest extends TestCase
             }
         };
 
-        $invoiceId = Uuid::uuid4();
+        $deliveryId = DeliveryId::generate();
 
         new NotificationFacadeInvoiceNotifier($facade)->notify(new InvoiceNotification(
-            $invoiceId,
+            Uuid::uuid4(),
+            $deliveryId,
             new Email('jane@example.com'),
             'Invoice subject',
             'Invoice message',
         ));
 
         self::assertEquals(
-            [new NotifyData($invoiceId, 'jane@example.com', 'Invoice subject', 'Invoice message')],
+            [new NotifyData($deliveryId->value, 'jane@example.com', 'Invoice subject', 'Invoice message')],
             $facade->received,
         );
     }

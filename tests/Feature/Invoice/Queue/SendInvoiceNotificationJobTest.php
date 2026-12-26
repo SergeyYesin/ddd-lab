@@ -31,7 +31,7 @@ final class SendInvoiceNotificationJobTest extends TestCase
     {
         $invoice = InvoiceModel::factory()->sending()->withProductLines()->create();
 
-        $this->handle($invoice->id);
+        $this->handle($invoice->delivery_id);
 
         self::assertCount(1, $this->notifier->sent);
         self::assertSame($invoice->id, $this->notifier->sent[0]->invoiceId->toString());
@@ -42,9 +42,9 @@ final class SendInvoiceNotificationJobTest extends TestCase
     #[DataProvider('notSendingStatuses')]
     public function test_handle_skips_invoice_not_in_sending(StatusEnum $status): void
     {
-        $invoice = InvoiceModel::factory()->state(['status' => $status->value])->withProductLines()->create();
+        $invoice = InvoiceModel::factory()->sending()->state(['status' => $status->value])->withProductLines()->create();
 
-        $this->handle($invoice->id);
+        $this->handle($invoice->delivery_id);
 
         self::assertSame([], $this->notifier->sent);
         $this->assertStatus($invoice, $status);
@@ -69,7 +69,7 @@ final class SendInvoiceNotificationJobTest extends TestCase
         $this->notifier->failTimes(1);
 
         try {
-            $this->handle($invoice->id);
+            $this->handle($invoice->delivery_id);
             self::fail('Expected RuntimeException');
         } catch (RuntimeException) {
             $this->assertStatus($invoice, StatusEnum::Sending);
@@ -80,23 +80,32 @@ final class SendInvoiceNotificationJobTest extends TestCase
     {
         $invoice = InvoiceModel::factory()->sending()->withProductLines()->create();
 
-        new SendInvoiceNotificationJob($invoice->id)->failed(new RuntimeException('Mail server down'));
+        new SendInvoiceNotificationJob($invoice->delivery_id)->failed(new RuntimeException('Mail server down'));
 
         $this->assertStatus($invoice, StatusEnum::Draft);
+    }
+
+    public function test_job_queued_before_delivery_ids_uses_invoice_id_as_delivery_id(): void
+    {
+        $id = Uuid::uuid4()->toString();
+        $payload = str_replace('s:10:"deliveryId"', 's:9:"invoiceId"', serialize(new SendInvoiceNotificationJob($id)));
+        self::assertStringContainsString('"invoiceId"', $payload);
+
+        self::assertSame($id, unserialize($payload)->deliveryId);
     }
 
     public function test_failed_keeps_delivered_invoice_delivered(): void
     {
         $invoice = InvoiceModel::factory()->sentToClient()->withProductLines()->create();
 
-        new SendInvoiceNotificationJob($invoice->id)->failed(new RuntimeException('Timeout'));
+        new SendInvoiceNotificationJob($invoice->delivery_id)->failed(new RuntimeException('Timeout'));
 
         $this->assertStatus($invoice, StatusEnum::SentToClient);
     }
 
-    private function handle(string $invoiceId): void
+    private function handle(string $deliveryId): void
     {
-        $this->app->call([new SendInvoiceNotificationJob($invoiceId), 'handle']);
+        $this->app->call([new SendInvoiceNotificationJob($deliveryId), 'handle']);
     }
 
     private function assertStatus(InvoiceModel $invoice, StatusEnum $status): void

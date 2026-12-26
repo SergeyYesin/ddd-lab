@@ -4,11 +4,15 @@ declare(strict_types=1);
 
 namespace Tests\Unit\Invoice\Domain;
 
+use DateTimeImmutable;
+use Modules\Invoices\Domain\Entities\Invoice;
 use Modules\Invoices\Domain\Enums\StatusEnum;
 use Modules\Invoices\Domain\Events\InvoiceSendingStarted;
 use Modules\Invoices\Domain\Exceptions\InvalidInvoiceException;
 use Modules\Invoices\Domain\Exceptions\InvalidStatusTransitionException;
 use Modules\Invoices\Domain\Exceptions\InvoiceNotSendingException;
+use Modules\Invoices\Domain\Exceptions\StaleDeliveryException;
+use Modules\Invoices\Domain\ValueObjects\DeliveryId;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Tests\Support\Invoices\InvoiceMother;
@@ -54,16 +58,21 @@ final class InvoiceTest extends TestCase
     {
         $invoice = InvoiceMother::invoice();
 
-        $invoice->send();
+        $deliveryId = DeliveryId::generate();
+        $startedAt = new DateTimeImmutable('2026-01-01 12:00:00');
+
+        $invoice->send($deliveryId, $startedAt);
 
         self::assertSame(StatusEnum::Sending, $invoice->status);
-        self::assertEquals([new InvoiceSendingStarted($invoice->id)], $invoice->recordedEvents());
+        self::assertSame($deliveryId, $invoice->sendingAttempt?->deliveryId);
+        self::assertSame($startedAt, $invoice->sendingAttempt->startedAt);
+        self::assertEquals([new InvoiceSendingStarted($invoice->id, $deliveryId)], $invoice->recordedEvents());
     }
 
     public function test_clear_recorded_events_empties_them(): void
     {
         $invoice = InvoiceMother::invoice();
-        $invoice->send();
+        $this->send($invoice);
 
         $invoice->clearRecordedEvents();
 
@@ -76,7 +85,7 @@ final class InvoiceTest extends TestCase
 
         $this->expectException(InvalidInvoiceException::class);
 
-        $invoice->send();
+        $this->send($invoice);
     }
 
     #[DataProvider('nonBillableLines')]
@@ -85,7 +94,7 @@ final class InvoiceTest extends TestCase
         $invoice = InvoiceMother::invoice(StatusEnum::Draft, InvoiceMother::line(), InvoiceMother::line($quantity, $unitPrice));
 
         try {
-            $invoice->send();
+            $this->send($invoice);
             self::fail('Expected InvalidInvoiceException');
         } catch (InvalidInvoiceException) {
             self::assertSame(StatusEnum::Draft, $invoice->status);
@@ -106,7 +115,7 @@ final class InvoiceTest extends TestCase
 
         $this->expectException(InvalidStatusTransitionException::class);
 
-        $invoice->send();
+        $this->send($invoice);
     }
 
     public static function nonDraftStatuses(): iterable
@@ -119,7 +128,7 @@ final class InvoiceTest extends TestCase
     {
         $invoice = InvoiceMother::invoice(StatusEnum::Sending);
 
-        $invoice->markDelivered();
+        $invoice->markDelivered($invoice->sendingAttempt->deliveryId ?? DeliveryId::generate());
 
         self::assertSame(StatusEnum::SentToClient, $invoice->status);
     }
@@ -131,7 +140,7 @@ final class InvoiceTest extends TestCase
 
         $this->expectException(InvalidStatusTransitionException::class);
 
-        $invoice->markDelivered();
+        $invoice->markDelivered($invoice->sendingAttempt->deliveryId ?? DeliveryId::generate());
     }
 
     public static function nonSendingStatuses(): iterable
@@ -144,9 +153,10 @@ final class InvoiceTest extends TestCase
     {
         $invoice = InvoiceMother::invoice(StatusEnum::Sending);
 
-        $invoice->cancelSending();
+        $invoice->cancelSending($invoice->sendingAttempt->deliveryId);
 
         self::assertSame(StatusEnum::Draft, $invoice->status);
+        self::assertNull($invoice->sendingAttempt);
     }
 
     #[DataProvider('nonSendingStatuses')]
@@ -156,7 +166,52 @@ final class InvoiceTest extends TestCase
 
         $this->expectException(InvalidStatusTransitionException::class);
 
-        $invoice->cancelSending();
+        $invoice->cancelSending($invoice->sendingAttempt->deliveryId ?? DeliveryId::generate());
+    }
+
+    public function test_start_handover_records_moment_and_keeps_sending(): void
+    {
+        $invoice = InvoiceMother::invoice(StatusEnum::Sending);
+        $moment = new DateTimeImmutable('2026-01-01 12:00:00');
+
+        $invoice->startHandover($invoice->sendingAttempt->deliveryId, $moment);
+
+        self::assertSame(StatusEnum::Sending, $invoice->status);
+        self::assertSame($moment, $invoice->sendingAttempt->handoverStartedAt);
+    }
+
+    #[DataProvider('nonSendingStatuses')]
+    public function test_start_handover_rejects_invoice_not_in_sending(StatusEnum $status): void
+    {
+        $invoice = InvoiceMother::invoice($status);
+
+        $this->expectException(InvoiceNotSendingException::class);
+
+        $invoice->startHandover($invoice->sendingAttempt->deliveryId ?? DeliveryId::generate(), new DateTimeImmutable);
+    }
+
+    public function test_earlier_delivery_cannot_change_a_new_attempt(): void
+    {
+        $invoice = InvoiceMother::invoice(StatusEnum::Sending);
+        $earlier = $invoice->sendingAttempt->deliveryId;
+        $invoice->cancelSending($earlier);
+        $this->send($invoice);
+
+        $startHandover = static fn (DeliveryId $deliveryId) => $invoice->startHandover($deliveryId, new DateTimeImmutable);
+
+        foreach ([$invoice->markDelivered(...), $invoice->cancelSending(...), $startHandover] as $change) {
+            try {
+                $change($earlier);
+                self::fail('Expected StaleDeliveryException');
+            } catch (StaleDeliveryException) {
+                self::assertSame(StatusEnum::Sending, $invoice->status);
+            }
+        }
+    }
+
+    private function send(Invoice $invoice): void
+    {
+        $invoice->send(DeliveryId::generate(), new DateTimeImmutable);
     }
 
     public function test_notification_addresses_customer_with_total(): void
@@ -166,6 +221,7 @@ final class InvoiceTest extends TestCase
         $notification = $invoice->notification();
 
         self::assertTrue($notification->invoiceId->equals($invoice->id));
+        self::assertSame($invoice->sendingAttempt?->deliveryId, $notification->deliveryId);
         self::assertSame('jane@example.com', $notification->recipient->value);
         self::assertSame("Invoice {$invoice->id->toString()}", $notification->subject);
         self::assertSame('Hello Jane Doe, your invoice total is 350.', $notification->message);

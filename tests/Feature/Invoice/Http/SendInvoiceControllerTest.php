@@ -83,7 +83,7 @@ final class SendInvoiceControllerTest extends TestCase
         $id = InvoiceModel::factory()->withProductLines()->create()->id;
 
         $this->postJson(route('invoices.send', $id))->assertAccepted();
-        new SendInvoiceNotificationJob($id)->failed(new RuntimeException('Mail server down'));
+        new SendInvoiceNotificationJob(InvoiceModel::query()->findOrFail($id)->delivery_id)->failed(new RuntimeException('Mail server down'));
         $this->assertDatabaseHas('invoices', ['id' => $id, 'status' => 'draft']);
 
         $this->postJson(route('invoices.send', $id))

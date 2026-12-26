@@ -18,7 +18,7 @@ final readonly class NotificationFacadeInvoiceNotifier implements InvoiceNotifie
     public function notify(InvoiceNotification $notification): void
     {
         $this->notifications->notify(new NotifyData(
-            resourceId: $notification->invoiceId,
+            resourceId: $notification->deliveryId->value,
             toEmail: $notification->recipient->value,
             subject: $notification->subject,
             message: $notification->message,

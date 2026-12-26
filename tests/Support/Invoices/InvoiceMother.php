@@ -4,10 +4,12 @@ declare(strict_types=1);
 
 namespace Tests\Support\Invoices;
 
+use DateTimeImmutable;
 use Modules\Invoices\Domain\Entities\Invoice;
 use Modules\Invoices\Domain\Entities\ProductLine;
 use Modules\Invoices\Domain\Enums\StatusEnum;
 use Modules\Invoices\Domain\ValueObjects\CustomerName;
+use Modules\Invoices\Domain\ValueObjects\DeliveryId;
 use Modules\Invoices\Domain\ValueObjects\Email;
 use Modules\Invoices\Domain\ValueObjects\Money;
 use Modules\Invoices\Domain\ValueObjects\ProductName;
@@ -18,6 +20,7 @@ final class InvoiceMother
 {
     public static function invoice(StatusEnum $status = StatusEnum::Draft, ProductLine ...$lines): Invoice
     {
+        $deliveryId = DeliveryId::generate();
         $invoice = Invoice::create(
             Uuid::uuid4(),
             new CustomerName('Jane Doe'),
@@ -26,11 +29,11 @@ final class InvoiceMother
         );
 
         if ($status !== StatusEnum::Draft) {
-            $invoice->send();
+            $invoice->send($deliveryId, new DateTimeImmutable);
         }
 
         if ($status === StatusEnum::SentToClient) {
-            $invoice->markDelivered();
+            $invoice->markDelivered($deliveryId);
         }
 
         $invoice->clearRecordedEvents();

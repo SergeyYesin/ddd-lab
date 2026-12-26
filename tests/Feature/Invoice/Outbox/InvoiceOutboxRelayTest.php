@@ -8,6 +8,7 @@ use Illuminate\Console\Scheduling\Event;
 use Illuminate\Console\Scheduling\Schedule;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Queue;
+use Modules\Invoices\Domain\ValueObjects\DeliveryId;
 use Modules\Invoices\Infrastructure\Outbox\InvoiceOutbox;
 use Modules\Invoices\Infrastructure\Outbox\InvoiceOutboxRelay;
 use Modules\Invoices\Infrastructure\Persistence\Models\InvoiceModel;
@@ -28,7 +29,7 @@ final class InvoiceOutboxRelayTest extends TestCase
         self::assertSame(
             [$first, $second],
             Queue::pushed(SendInvoiceNotificationJob::class)
-                ->map(static fn (SendInvoiceNotificationJob $job): string => $job->invoiceId)
+                ->map(static fn (SendInvoiceNotificationJob $job): string => $job->deliveryId)
                 ->all(),
         );
         $this->assertDatabaseMissing(InvoiceOutbox::TABLE, ['dispatched_at' => null]);
@@ -95,10 +96,14 @@ final class InvoiceOutboxRelayTest extends TestCase
 
     private function pendingMessage(): string
     {
-        $id = InvoiceModel::factory()->sending()->withProductLines()->create()->id;
+        $invoice = InvoiceModel::factory()->sending()->withProductLines()->create();
 
-        $this->app->make(InvoiceOutbox::class)->append(InvoiceOutbox::SENDING_STARTED, Uuid::fromString($id));
+        $this->app->make(InvoiceOutbox::class)->append(
+            InvoiceOutbox::SENDING_STARTED,
+            Uuid::fromString($invoice->id),
+            DeliveryId::fromString($invoice->delivery_id),
+        );
 
-        return $id;
+        return $invoice->delivery_id;
     }
 }

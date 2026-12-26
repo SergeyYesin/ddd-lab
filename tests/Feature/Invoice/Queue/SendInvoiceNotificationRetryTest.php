@@ -21,10 +21,7 @@ final class SendInvoiceNotificationRetryTest extends TestCase
 
         $this->freezeTime();
 
-        config([
-            'queue.default' => 'database',
-            'queue.failed.driver' => 'null',
-        ]);
+        config(['queue.default' => 'database']);
 
         Schema::create('jobs', static function (Blueprint $table): void {
             $table->id();
@@ -59,6 +56,7 @@ final class SendInvoiceNotificationRetryTest extends TestCase
         $this->work();
         $this->assertStatus($id, 'draft');
         $this->assertDatabaseCount('jobs', 0);
+        $this->assertDatabaseCount('failed_jobs', 1);
         self::assertSame([], $notifier->sent);
     }
 
