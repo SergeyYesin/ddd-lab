@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Modules\Invoices\Infrastructure\Persistence\Models;
 
+use Carbon\CarbonImmutable;
 use Database\Factories\InvoiceModelFactory;
 use Illuminate\Database\Eloquent\Attributes\UseFactory;
 use Illuminate\Database\Eloquent\Collection;
@@ -17,6 +18,10 @@ use Illuminate\Support\Carbon;
  * @property string $customer_name
  * @property string $customer_email
  * @property string $status
+ * @property int $version
+ * @property string|null $delivery_id
+ * @property CarbonImmutable|null $sending_started_at
+ * @property CarbonImmutable|null $handover_started_at
  * @property Carbon|null $created_at
  * @property Carbon|null $updated_at
  * @property-read Collection<int, ProductLineModel> $productLines
@@ -34,6 +39,15 @@ final class InvoiceModel extends Model
     protected $keyType = 'string';
 
     protected $guarded = [];
+
+    protected function casts(): array
+    {
+        return [
+            'version' => 'integer',
+            'sending_started_at' => 'immutable_datetime',
+            'handover_started_at' => 'immutable_datetime',
+        ];
+    }
 
     /** @return HasMany<ProductLineModel, $this> */
     public function productLines(): HasMany

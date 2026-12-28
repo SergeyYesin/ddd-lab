@@ -23,6 +23,38 @@ services:
             - sail
         depends_on:
             - redis
+    queue:
+        image: 'sail-8.5/app'
+        pull_policy: never
+        init: true
+        restart: unless-stopped
+        command: ['php', 'artisan', 'queue:listen']
+        environment:
+            WWWUSER: '${WWWUSER}'
+            LARAVEL_SAIL: 1
+        volumes:
+            - '.:/var/www/html'
+        networks:
+            - sail
+        depends_on:
+            - app
+            - redis
+    scheduler:
+        image: 'sail-8.5/app'
+        pull_policy: never
+        init: true
+        restart: unless-stopped
+        command: ['php', 'artisan', 'schedule:work']
+        environment:
+            WWWUSER: '${WWWUSER}'
+            LARAVEL_SAIL: 1
+        volumes:
+            - '.:/var/www/html'
+        networks:
+            - sail
+        depends_on:
+            - app
+            - redis
     redis:
         image: 'redis:alpine'
         ports:

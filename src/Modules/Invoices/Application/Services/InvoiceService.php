@@ -4,19 +4,26 @@ declare(strict_types=1);
 
 namespace Modules\Invoices\Application\Services;
 
-use Illuminate\Contracts\Bus\Dispatcher;
+use Closure;
+use DateInterval;
+use Modules\Invoices\Application\Contracts\InvoiceNotifierInterface;
 use Modules\Invoices\Application\Data\CreateInvoiceData;
 use Modules\Invoices\Application\Data\ProductLineData;
-use Modules\Invoices\Application\Exceptions\InvoiceNotificationFailedException;
-use Modules\Invoices\Application\Jobs\SendInvoiceNotificationJob;
 use Modules\Invoices\Domain\Entities\Invoice;
 use Modules\Invoices\Domain\Entities\ProductLine;
-use Modules\Invoices\Domain\Enums\StatusEnum;
+use Modules\Invoices\Domain\Exceptions\ConcurrentModificationException;
 use Modules\Invoices\Domain\Exceptions\InvalidStatusTransitionException;
 use Modules\Invoices\Domain\Exceptions\InvoiceNotFoundException;
+use Modules\Invoices\Domain\Exceptions\InvoiceNotSendingException;
+use Modules\Invoices\Domain\Exceptions\StaleDeliveryException;
 use Modules\Invoices\Domain\Repositories\InvoiceRepositoryInterface;
-use Modules\Notifications\Api\Data\NotifyData;
-use Modules\Notifications\Api\NotificationFacadeInterface;
+use Modules\Invoices\Domain\ValueObjects\CustomerName;
+use Modules\Invoices\Domain\ValueObjects\DeliveryId;
+use Modules\Invoices\Domain\ValueObjects\Email;
+use Modules\Invoices\Domain\ValueObjects\Money;
+use Modules\Invoices\Domain\ValueObjects\ProductName;
+use Modules\Invoices\Domain\ValueObjects\Quantity;
+use Psr\Clock\ClockInterface;
 use Psr\Log\LoggerInterface;
 use Ramsey\Uuid\Uuid;
 use Ramsey\Uuid\UuidInterface;
@@ -26,154 +33,146 @@ final readonly class InvoiceService
 {
     public function __construct(
         private InvoiceRepositoryInterface $invoices,
-        private NotificationFacadeInterface $notifications,
-        private Dispatcher $bus,
+        private InvoiceNotifierInterface $notifier,
         private LoggerInterface $logger,
+        private ClockInterface $clock,
     ) {}
 
-    public function create(CreateInvoiceData $data): Invoice
+    public function create(CreateInvoiceData $data): UuidInterface
     {
         $invoice = Invoice::create(
             Uuid::uuid4(),
-            $data->customerName,
-            $data->customerEmail,
+            new CustomerName($data->customerName),
+            new Email($data->customerEmail),
             ...array_map(
                 static fn (ProductLineData $line): ProductLine => new ProductLine(
                     id: Uuid::uuid7(),
-                    name: $line->name,
-                    quantity: $line->quantity,
-                    unitPrice: $line->unitPrice,
+                    name: new ProductName($line->name),
+                    quantity: new Quantity($line->quantity),
+                    unitPrice: new Money($line->unitPrice),
                 ),
                 $data->productLines,
             ),
         );
 
-        $this->invoices->add($invoice);
+        $this->invoices->save($invoice);
 
-        return $invoice;
+        return $invoice->id;
     }
 
-    public function get(UuidInterface $id): Invoice
+    public function send(UuidInterface $id): void
     {
-        return $this->invoices->find($id) ?? throw new InvoiceNotFoundException($id);
+        $invoice = $this->invoices->find($id) ?? throw new InvoiceNotFoundException($id);
+
+        $invoice->send(DeliveryId::generate(), $this->clock->now());
+
+        $this->invoices->save($invoice);
     }
 
-    public function send(UuidInterface $id): Invoice
+    public function notifyCustomer(DeliveryId $deliveryId): void
     {
-        $invoice = $this->get($id);
-
-        $invoice->send();
-        $this->invoices->saveStatus($invoice, StatusEnum::Draft);
-
-        try {
-            $this->bus->dispatch(new SendInvoiceNotificationJob($invoice->id->toString()));
-        } catch (Throwable $exception) {
-            $this->revertToDraft($invoice, $exception);
-
-            throw new InvoiceNotificationFailedException($invoice->id, $exception);
-        }
-
-        return $invoice;
-    }
-
-    public function notifyCustomer(UuidInterface $id): void
-    {
-        $invoice = $this->invoices->find($id);
-
-        if ($invoice?->status !== StatusEnum::Sending) {
-            $this->logger->info(
-                'Invoice notification skipped for invoice not in sending status',
-                [
-                    'invoice_id' => $id->toString(),
-                    'status' => $invoice?->status->value,
-                ]
-            );
-
-            return;
-        }
-
-        $this->notifications->notify(new NotifyData(
-            resourceId: $invoice->id,
-            toEmail: $invoice->customerEmail,
-            subject: "Invoice {$invoice->id->toString()}",
-            message: "Hello {$invoice->customerName}, your invoice total is {$invoice->totalPrice}.",
-        ));
-    }
-
-    public function abandonSending(UuidInterface $id, ?Throwable $reason): void
-    {
-        $invoice = $this->invoices->find($id);
-
-        if ($invoice?->status !== StatusEnum::Sending) {
-            $this->logger->info(
-                'Invoice notification failure ignored for invoice not in sending status',
-                [
-                    'invoice_id' => $id->toString(),
-                    'status' => $invoice?->status->value,
-                ]
-            );
-
-            return;
-        }
-
-        $this->revertToDraft($invoice, $reason);
-    }
-
-    public function markDelivered(UuidInterface $id): void
-    {
-        $invoice = $this->invoices->find($id);
+        $invoice = $this->findDelivery($deliveryId);
 
         if ($invoice === null) {
             return;
         }
 
-        if ($invoice->status !== StatusEnum::Sending) {
-            $this->logger->info(
-                'Delivery webhook ignored for invoice not in sending status',
-                [
-                    'invoice_id' => $id->toString(),
-                    'status' => $invoice->status->value,
-                ]
-            );
+        $handoverStarted = $this->change(
+            $invoice,
+            $deliveryId,
+            fn (DeliveryId $deliveryId) => $invoice->startHandover($deliveryId, $this->clock->now()),
+        );
 
+        if (! $handoverStarted) {
             return;
         }
 
-        $invoice->markDelivered();
+        $this->notifier->notify($invoice->notification());
 
-        try {
-            $this->invoices->saveStatus($invoice, StatusEnum::Sending);
-        } catch (InvalidStatusTransitionException) {
-            $this->logger->info(
-                'Delivery webhook lost a race with another status change',
-                [
-                    'invoice_id' => $id->toString(),
-                ]
-            );
+        $this->logger->info('Invoice notification handed over', [
+            'invoice_id' => $invoice->id->toString(),
+            'delivery_id' => $deliveryId->toString(),
+        ]);
+    }
+
+    public function abandonSending(DeliveryId $deliveryId, ?Throwable $reason): void
+    {
+        $this->logger->error('Invoice notification failed, returning invoice to draft', [
+            'delivery_id' => $deliveryId->toString(),
+            'exception' => $reason,
+        ]);
+
+        $invoice = $this->findDelivery($deliveryId);
+
+        if ($invoice !== null) {
+            $this->change($invoice, $deliveryId, $invoice->cancelSending(...));
         }
     }
 
-    private function revertToDraft(Invoice $invoice, ?Throwable $reason): void
+    public function markDelivered(DeliveryId $deliveryId): void
     {
-        $this->logger->error(
-            'Invoice notification failed, returning invoice to draft',
-            [
-                'invoice_id' => $invoice->id->toString(),
-                'exception' => $reason,
-            ]
+        $invoice = $this->findDelivery($deliveryId);
+
+        if ($invoice !== null) {
+            $this->change($invoice, $deliveryId, $invoice->markDelivered(...));
+        }
+    }
+
+    public function expireSending(int $confirmationMinutes, int $handoverMinutes, int $limit = 100): int
+    {
+        $now = $this->clock->now();
+        $overdue = $this->invoices->findOverdueSending(
+            $now->sub(new DateInterval("PT{$confirmationMinutes}M")),
+            $now->sub(new DateInterval("PT{$handoverMinutes}M")),
+            $limit,
         );
+        $expired = 0;
 
-        $invoice->cancelSending();
+        foreach ($overdue as $invoice) {
+            $deliveryId = $invoice->sendingAttempt?->deliveryId;
 
+            if ($deliveryId === null || ! $this->change($invoice, $deliveryId, $invoice->cancelSending(...))) {
+                continue;
+            }
+
+            $this->logger->warning('Invoice delivery was not confirmed in time, invoice returned to draft', [
+                'invoice_id' => $invoice->id->toString(),
+                'delivery_id' => $deliveryId->toString(),
+            ]);
+            $expired++;
+        }
+
+        return $expired;
+    }
+
+    private function findDelivery(DeliveryId $deliveryId): ?Invoice
+    {
+        $invoice = $this->invoices->findByDeliveryId($deliveryId);
+
+        if ($invoice === null) {
+            $this->logger->warning('No invoice is waiting for this delivery', [
+                'delivery_id' => $deliveryId->toString(),
+            ]);
+        }
+
+        return $invoice;
+    }
+
+    private function change(Invoice $invoice, DeliveryId $deliveryId, Closure $change): bool
+    {
         try {
-            $this->invoices->saveStatus($invoice, StatusEnum::Sending);
-        } catch (InvalidStatusTransitionException) {
-            $this->logger->info(
-                'Invoice status changed while returning it to draft, keeping the newer status',
-                [
-                    'invoice_id' => $invoice->id->toString(),
-                ]
-            );
+            $change($deliveryId);
+            $this->invoices->save($invoice);
+
+            return true;
+        } catch (InvalidStatusTransitionException|InvoiceNotSendingException|StaleDeliveryException|ConcurrentModificationException $exception) {
+            $this->logger->info('Invoice change skipped', [
+                'invoice_id' => $invoice->id->toString(),
+                'delivery_id' => $deliveryId->toString(),
+                'reason' => $exception->getMessage(),
+            ]);
+
+            return false;
         }
     }
 }

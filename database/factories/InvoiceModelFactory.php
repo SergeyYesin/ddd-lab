@@ -26,12 +26,21 @@ final class InvoiceModelFactory extends Factory
 
     public function sending(): self
     {
-        return $this->state(['status' => StatusEnum::Sending->value]);
+        return $this->attempted(StatusEnum::Sending);
     }
 
     public function sentToClient(): self
     {
-        return $this->state(['status' => StatusEnum::SentToClient->value]);
+        return $this->attempted(StatusEnum::SentToClient);
+    }
+
+    private function attempted(StatusEnum $status): self
+    {
+        return $this->state(fn (): array => [
+            'status' => $status->value,
+            'delivery_id' => Uuid::uuid4()->toString(),
+            'sending_started_at' => now(),
+        ]);
     }
 
     public function withProductLines(int $count = 1, array $attributes = []): self
