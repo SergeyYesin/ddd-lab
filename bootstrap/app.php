@@ -4,11 +4,8 @@ use Illuminate\Foundation\Application;
 use Illuminate\Foundation\Configuration\Exceptions;
 use Illuminate\Foundation\Configuration\Middleware;
 use Illuminate\Http\Request;
-use Modules\Invoices\Domain\Exceptions\ConcurrentModificationException;
-use Modules\Invoices\Domain\Exceptions\InvalidInvoiceException;
-use Modules\Invoices\Domain\Exceptions\InvalidStatusTransitionException;
-use Modules\Invoices\Domain\Exceptions\InvoiceNotFoundException;
 use Modules\Invoices\Presentation\Http\InvoiceExceptionRenderer;
+use Modules\Shared\Domain\Exceptions\DomainException;
 
 return Application::configure(basePath: dirname(__DIR__))
     ->withRouting(
@@ -22,11 +19,6 @@ return Application::configure(basePath: dirname(__DIR__))
     })
     ->withExceptions(function (Exceptions $exceptions) {
         $exceptions->shouldRenderJsonWhen(static fn (Request $request): bool => $request->is('api/*') || $request->expectsJson());
-        $exceptions->dontReport([
-            InvoiceNotFoundException::class,
-            InvalidInvoiceException::class,
-            InvalidStatusTransitionException::class,
-            ConcurrentModificationException::class,
-        ]);
+        $exceptions->dontReport(DomainException::class);
         $exceptions->render(InvoiceExceptionRenderer::render(...));
     })->create();

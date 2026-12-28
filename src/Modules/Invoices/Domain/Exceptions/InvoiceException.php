@@ -4,6 +4,6 @@ declare(strict_types=1);
 
 namespace Modules\Invoices\Domain\Exceptions;
 
-use DomainException;
+use Modules\Shared\Domain\Exceptions\DomainException;
 
 abstract class InvoiceException extends DomainException {}
